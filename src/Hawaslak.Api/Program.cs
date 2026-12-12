@@ -1257,29 +1257,21 @@ VALUES(@n,@c,@u,@a,@l) ON CONFLICT(feed_url) DO UPDATE SET name=EXCLUDED.name,co
     }
     public async Task<int> Import(long feedId,bool autoPublish,IEnumerable<FeedItem> items,CancellationToken ct)
     {
+        var now=DateTimeOffset.UtcNow;
+        var fresh=items.Where(item=>item.Published>=now.AddMinutes(-15)&&item.Published<=now.AddMinutes(2)).ToList();
+        if(fresh.Count==0)return 0;
         await using var conn=await Open(ct);
         var total=0;
         var feedCategory=await FeedCategory(feedId,conn,ct);
-        foreach(var item in items)
+        var contentKind=await FeedEditorialKind(feedId,conn,ct);
+        foreach(var item in fresh)
         {
-            var contentKind = await FeedEditorialKind(feedId,conn,ct);
             // Only ingest items originally published during the latest 15 minutes.
             // This is also enforced here to protect manual collection and future callers.
             var receivedAt=DateTimeOffset.UtcNow;
             if(item.Published < receivedAt.AddMinutes(-15) || item.Published > receivedAt.AddMinutes(2)) continue;
             await using var cmd=new NpgsqlCommand(@"INSERT INTO news_items(feed_id,title,title_ar,subject,original_url,author_name,original_published_at,status,published_at,country_code,category,rss_excerpt,source_image_url,content_kind)
-VALUES(@f,@t,@titleAr,@s,@u,@a,@p,@status,@published,(SELECT country_code FROM news_feeds WHERE id=@f),@category,@excerpt,@image,@contentKind) ON CONFLICT(original_url) DO NOTHING",conn);
-            // Avoid duplicate headlines across feeds without touching already published records.
-            await using(var duplicate=new NpgsqlCommand(@"SELECT EXISTS(
-SELECT 1 FROM news_items
-WHERE original_published_at >= now() - interval '24 hours'
-AND lower(regexp_replace(title, '[^[:alnum:]ء-ي]+', '', 'g')) =
-    lower(regexp_replace(@incoming_title, '[^[:alnum:]ء-ي]+', '', 'g'))
-)",conn))
-            {
-                duplicate.Parameters.AddWithValue("incoming_title",item.Title);
-                if((bool)(await duplicate.ExecuteScalarAsync(ct))!) continue;
-            }
+SELECT @f,@t,@titleAr,@s,@u,@a,@p,@status,@published,(SELECT country_code FROM news_feeds WHERE id=@f),@category,@excerpt,@image,@contentKind WHERE NOT EXISTS (SELECT 1 FROM news_items WHERE original_published_at >= now() - interval '24 hours' AND lower(regexp_replace(title, '[^[:alnum:]ء-ي]+', '', 'g')) = lower(regexp_replace(@t, '[^[:alnum:]ء-ي]+', '', 'g'))) ON CONFLICT(original_url) DO NOTHING",conn);
             cmd.Parameters.AddWithValue("f",feedId);
             cmd.Parameters.AddWithValue("contentKind",contentKind);
             cmd.Parameters.AddWithValue("t",item.Title);
