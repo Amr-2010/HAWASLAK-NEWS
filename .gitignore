@@ -1,0 +1,15 @@
+
+# Regenerable development dependencies and caches
+node_modules/
+**/bin/
+**/obj/
+.dart_tool/
+.gradle/
+.vs/
+.npm/
+**/.vite/
+**/.next/cache/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
