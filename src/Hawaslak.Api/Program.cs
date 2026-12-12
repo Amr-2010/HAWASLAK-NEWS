@@ -34,9 +34,17 @@ app.MapPost("/api/admin/ads",async (HttpRequest request,NewsStore store,AdInput 
  return Results.Ok(new {id=await store.SaveAd(input,ct)});
 });
 app.MapDelete("/api/admin/ads/{id:long}",async (long id,HttpRequest request,NewsStore store,CancellationToken ct)=>Authorized(request)?Results.Ok(new {deleted=await store.DeleteAd(id,ct)}):Results.Unauthorized());
-// Explicit, administrator-triggered one-day retention cleanup. Never touches other tables.
-app.MapGet("/api/admin/news/cleanup-preview",async (HttpRequest request,NewsStore store,CancellationToken ct)=>Authorized(request)?Results.Ok(await store.PreviewNewsCleanup(ct)):Results.Unauthorized());
-app.MapPost("/api/admin/news/cleanup-20261121",async (HttpRequest request,NewsStore store,CancellationToken ct)=>Authorized(request)?Results.Ok(await store.CleanupNewsExceptNovember21(ct)):Results.Unauthorized());
+// Administrator-only date range cleanup, inclusive Cairo dates.
+app.MapGet("/api/admin/news/cleanup-preview",async (HttpRequest request,NewsStore store,DateOnly from,DateOnly to,CancellationToken ct)=>{
+ if(!Authorized(request))return Results.Unauthorized();
+ if(from>to)return Results.BadRequest(new {error="Invalid date range"});
+ return Results.Ok(await store.NewsRangeCleanup(from,to,false,ct));
+});
+app.MapPost("/api/admin/news/cleanup-range",async (HttpRequest request,NewsStore store,DateOnly from,DateOnly to,CancellationToken ct)=>{
+ if(!Authorized(request))return Results.Unauthorized();
+ if(from>to)return Results.BadRequest(new {error="Invalid date range"});
+ return Results.Ok(await store.NewsRangeCleanup(from,to,true,ct));
+});
 app.MapGet("/api/news/counts", async (NewsStore store,CancellationToken ct)=>Results.Ok(await store.PublishedNewsCounts(ct))).CacheOutput(policy => policy.Expire(TimeSpan.FromSeconds(90)));
 app.MapGet("/api/news/filters", async (NewsStore store,CancellationToken ct)=>Results.Ok(await store.NewsFilters(ct))).CacheOutput(policy => policy.Expire(TimeSpan.FromSeconds(300)));
 app.MapGet("/api/news", async (NewsStore store, string? country, string? category, string? region, string? source, string? q, int? page, int? pageSize, CancellationToken ct) => Results.Ok(await store.NewsPage(country,category,region,source,q,page??1,pageSize??40,ct))).CacheOutput(policy => policy.Expire(TimeSpan.FromSeconds(60)));
@@ -234,23 +242,15 @@ record FeedItem(string Title, string Url, string? Author, DateTimeOffset Publish
 
 sealed class NewsStore
 {
-    public async Task<object> PreviewNewsCleanup(CancellationToken ct)
+    public async Task<object> NewsRangeCleanup(DateOnly from,DateOnly to,bool execute,CancellationToken ct)
     {
         await using var conn=await Open(ct);
-        await using var cmd=new NpgsqlCommand(@"SELECT COUNT(*) FILTER (WHERE (original_published_at AT TIME ZONE 'Africa/Cairo')::date=DATE '2026-11-21'),
-COUNT(*) FILTER (WHERE (original_published_at AT TIME ZONE 'Africa/Cairo')::date<>DATE '2026-11-21')
-FROM news_items",conn);
-        await using var r=await cmd.ExecuteReaderAsync(ct);await r.ReadAsync(ct);
-        return new {keep=r.GetInt64(0),delete=r.GetInt64(1),date="2026-11-21",timeZone="Africa/Cairo"};
-    }
-    public async Task<object> CleanupNewsExceptNovember21(CancellationToken ct)
-    {
-        await using var conn=await Open(ct);
-        await using var tx=await conn.BeginTransactionAsync(ct);
-        await using var cmd=new NpgsqlCommand(@"DELETE FROM news_items WHERE (original_published_at AT TIME ZONE 'Africa/Cairo')::date <> DATE '2026-11-21'",conn,tx);
-        var deleted=await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
-        return new {deleted,date="2026-11-21",table="news_items"};
+        const string predicate=" WHERE content_kind='news' AND (original_published_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN @from AND @to";
+        await using var cmd=new NpgsqlCommand((execute?"DELETE FROM news_items":"SELECT count(*) FROM news_items")+predicate,conn);
+        cmd.Parameters.AddWithValue("from",from);
+        cmd.Parameters.AddWithValue("to",to);
+        if(execute)return new {deleted=await cmd.ExecuteNonQueryAsync(ct)};
+        return new {delete=Convert.ToInt64(await cmd.ExecuteScalarAsync(ct)),from,to};
     }
 
     public async Task VisitorHeartbeat(Guid visitorId,CancellationToken ct)
@@ -1098,12 +1098,6 @@ FROM news_items WHERE status='published'",conn);
         while(await r.ReadAsync(ct))rows.Add(new {id=r.GetInt64(0),title=r.GetString(1),source=r.GetString(2),author=r.IsDBNull(3)?null:r.GetString(3),status=r.GetString(4),url=r.GetString(5),publishedAt=r.GetDateTime(6),images=r.GetInt32(7),country=r.IsDBNull(8)?null:r.GetString(8).Trim(),category=r.GetString(9),region=r.GetString(10),titleAr=r.IsDBNull(11)?null:r.GetString(11),subject=r.IsDBNull(12)?null:r.GetString(12),aiProvider=r.IsDBNull(13)?null:r.GetString(13),aiProcessedAt=r.IsDBNull(14)?(DateTime?)null:r.GetDateTime(14),rssExcerpt=r.IsDBNull(15)?null:r.GetString(15),sourceImageUrl=r.IsDBNull(16)?null:r.GetString(16)});
         return new {items=rows,total,page,pageSize,pages=Math.Max(1,(long)Math.Ceiling((double)total/pageSize))};
     }
-    public async Task<int> DeleteExpiredNews(CancellationToken ct)
-    {
-        await using var conn=await Open(ct);
-        await using var cmd=new NpgsqlCommand("DELETE FROM news_items WHERE content_kind='news' AND original_published_at < now() - interval '24 hours'",conn);
-        return await cmd.ExecuteNonQueryAsync(ct);
-    }
     public async Task<List<(long Id,string Title,string Source,string Country,string? Context)>> GetPendingAiBatch(int max,CancellationToken ct)
     {
         var rows=new List<(long,string,string,string,string?)>();
@@ -1111,10 +1105,11 @@ FROM news_items WHERE status='published'",conn);
         await using var cmd=new NpgsqlCommand(@"SELECT i.id,i.title,f.name,COALESCE(i.country_code,f.country_code),i.rss_excerpt FROM news_items i JOIN news_feeds f ON f.id=i.feed_id
 WHERE i.status IN ('pending','published')
 AND (NULLIF(btrim(i.title_ar),'') IS NULL OR NULLIF(btrim(i.subject),'') IS NULL)
+AND f.enabled=true
 AND (i.ai_processed_at IS NULL OR i.ai_processed_at < now() - interval '1 day')
 ORDER BY CASE WHEN i.status='pending' THEN 0 ELSE 1 END,
 CASE WHEN NULLIF(btrim(i.title_ar),'') IS NULL THEN 0 ELSE 1 END,
-i.imported_at DESC LIMIT @max",conn);
+i.imported_at ASC LIMIT @max",conn);
         cmd.Parameters.AddWithValue("max",Math.Clamp(max,1,20));
         await using var reader=await cmd.ExecuteReaderAsync(ct);
         while(await reader.ReadAsync(ct)) rows.Add((reader.GetInt64(0),reader.GetString(1),reader.GetString(2),reader.GetString(3).Trim(),reader.IsDBNull(4)?null:reader.GetString(4)));
@@ -1288,8 +1283,8 @@ SELECT @f,@t,@titleAr,@s,@u,@a,@p,@status,@published,(SELECT country_code FROM n
             // Automatically publish Arabic-language source headlines only, with a valid HTTPS publisher link.
             // Foreign-language headlines remain pending for editorial/AI preparation.
             var publishArabic=LooksArabic(item.Title)&&Uri.TryCreate(item.Url,UriKind.Absolute,out var sourceUri)&&sourceUri.Scheme==Uri.UriSchemeHttps;
-            cmd.Parameters.AddWithValue("status",(contentKind!="news"||publishArabic)?"published":"pending");
-            cmd.Parameters.AddWithValue("published",(contentKind!="news"||publishArabic)?DateTime.UtcNow:DBNull.Value);
+            cmd.Parameters.AddWithValue("status",publishArabic?"published":"pending");
+            cmd.Parameters.AddWithValue("published",publishArabic?DateTime.UtcNow:DBNull.Value);
             total+=await cmd.ExecuteNonQueryAsync(ct);
         }
         return total;
@@ -1337,7 +1332,7 @@ sealed class NewsCollector : BackgroundService
         await Task.Delay(TimeSpan.FromSeconds(20),stoppingToken);
         while(!stoppingToken.IsCancellationRequested)
         {
-            try { var deleted=await _store.DeleteExpiredNews(stoppingToken);if(deleted>0)_logger.LogInformation("Deleted {Count} news items older than 24 hours",deleted);await CollectOnce(stoppingToken); }
+            try { await CollectOnce(stoppingToken); }
             catch(Exception e) { _logger.LogError(e,"RSS cycle failed"); }
             await Task.Delay(TimeSpan.FromMinutes(15),stoppingToken);
         }
