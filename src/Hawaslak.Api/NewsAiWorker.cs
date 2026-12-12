@@ -38,7 +38,7 @@ sealed class NewsAiWorker : BackgroundService
                 {
                     _logger.LogWarning("AI processing suspended after error: {Message}",ex.Message);
                     _cooldownUntil=DateTime.UtcNow.AddMinutes(5);
-                    return new {processed=completed,error="AI provider failed; retry after cooldown. Check Render logs for the upstream error"};
+                    return new {processed=completed,published=await PublishIfEnabled(ct),error="AI provider failed; retry after cooldown. Check Render logs for the upstream error"};
                 }
             }
             return new {processed=completed,published=await PublishIfEnabled(ct),error=(string?)null};
@@ -46,7 +46,7 @@ sealed class NewsAiWorker : BackgroundService
         finally{_gate.Release();}
     }
     private async Task<int> PublishIfEnabled(CancellationToken ct) =>
-        !Environment.GetEnvironmentVariable("AI_AUTO_PUBLISH")?.Equals("false",StringComparison.OrdinalIgnoreCase)==true
+        !string.Equals(Environment.GetEnvironmentVariable("AI_AUTO_PUBLISH"),"false",StringComparison.OrdinalIgnoreCase)
         ? await _store.AutoPublishApproved(ct) : 0;
 
     protected override async Task ExecuteAsync(CancellationToken ct)
@@ -54,7 +54,7 @@ sealed class NewsAiWorker : BackgroundService
         try{await Task.Delay(TimeSpan.FromSeconds(45),ct);}catch(OperationCanceledException){return;}
         while(!ct.IsCancellationRequested)
         {
-            if(!Environment.GetEnvironmentVariable("AI_AUTO_PREPARE")?.Equals("false",StringComparison.OrdinalIgnoreCase)==true)
+            if(!string.Equals(Environment.GetEnvironmentVariable("AI_AUTO_PREPARE"),"false",StringComparison.OrdinalIgnoreCase))
             {
                 try{await ProcessBatch(20,ct);}
                 catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
